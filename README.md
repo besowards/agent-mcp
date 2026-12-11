@@ -2,6 +2,7 @@
 
 **Stop shipping bloated static `SKILL.md` files. Give vibe coders a live specialist agent over MCP.**
 
+[![CI](https://github.com/besowards/agent-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/besowards/agent-mcp/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Spec Version](https://img.shields.io/badge/Spec-v0.1.0-green.svg)](./SPEC.md)
 
