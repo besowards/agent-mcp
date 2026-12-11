@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-mcp.org/schemas/v0.1.0/trace.schema.json",
+  "title": "Agent MCP Session Trace Record",
+  "description": "Append-only JSONL interaction trace captured at the Agent MCP boundary for auditing, evals, and small-model distillation.",
+  "type": "object",
+  "required": [
+    "specVersion",
+    "traceId",
+    "receiptId",
+    "agent",
+    "action",
+    "input",
+    "receipt",
+    "createdAt"
+  ],
+  "properties": {
+    "specVersion": { "type": "string", "const": "0.1.0" },
+    "traceId": { "type": "string", "pattern": "^trc_" },
+    "receiptId": { "type": "string", "pattern": "^rcp_" },
+    "agent": { "type": "string" },
+    "action": { "type": "string", "enum": ["consult", "validate", "execute"] },
+    "input": {
+      "type": "object",
+      "required": ["task"],
+      "properties": {
+        "task": { "type": "string" },
+        "artifact": { "type": "string" },
+        "context": { "type": "object" },
+        "caller": { "type": "string" }
+      }
+    },
+    "receipt": { "$ref": "./decision-receipt.schema.json" },
+    "usage": {
+      "type": "object",
+      "properties": {
+        "inputTokens": { "type": "number" },
+        "outputTokens": { "type": "number" },
+        "totalTokens": { "type": "number" }
+      }
+    },
+    "learningsHash": { "type": "string" },
+    "createdAt": { "type": "string", "format": "date-time" }
+  }
+}

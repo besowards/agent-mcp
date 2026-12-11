@@ -1,0 +1,38 @@
+{
+  "name": "design-partner-agent",
+  "version": "0.1.0",
+  "domain": "design-system",
+  "description": "Live Design Partner Agent MCP — steers Lovable, Cursor, and Claude Code in-flight so UI ships on-brand on the first pass.",
+  "instructionsFile": "AGENT.md",
+  "learningsFile": "learnings.md",
+  "policiesDir": "policies",
+  "dataDir": ".agent-mcp",
+  "model": {
+    "provider": "heuristic",
+    "model": "heuristic-local"
+  },
+  "upstreams": [],
+  "rules": [
+    {
+      "id": "DS-001",
+      "description": "Use semantic design tokens instead of hardcoded hex colors.",
+      "severity": "needs_revision",
+      "pattern": "#[0-9a-f]{3,6}\\b",
+      "fix": "Replace hardcoded hex colors with semantic CSS variables (var(--surface), var(--accent), var(--text-primary))."
+    },
+    {
+      "id": "DS-002",
+      "description": "Avoid generic purple gradient SaaS hero clichés.",
+      "severity": "needs_revision",
+      "pattern": "(bg-gradient-to-[a-z]+.*purple|linear-gradient.*purple)",
+      "fix": "Use the editorial surface token var(--surface-hero) with a crisp 1px border instead of a purple gradient."
+    },
+    {
+      "id": "DS-003",
+      "description": "Icon-only buttons must include an accessible aria-label.",
+      "severity": "needs_revision",
+      "pattern": "<button(?![^>]*aria-label)[^>]*>\\s*<(svg|Icon)",
+      "fix": "Add aria-label to icon-only <button> elements."
+    }
+  ]
+}

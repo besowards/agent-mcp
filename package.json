@@ -1,0 +1,64 @@
+{
+  "name": "agent-mcp",
+  "version": "0.1.0",
+  "description": "Turn any tool, design system, or MCP server into a live, self-improving specialist Agent MCP — built for vibe coders and domain teams.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "author": "Supersynchronous",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/besowards/agent-mcp.git"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "agent-mcp",
+    "agentic-mcp",
+    "ai-agents",
+    "vibe-coding",
+    "cursor",
+    "claude-code",
+    "lovable",
+    "evals",
+    "harness"
+  ],
+  "bin": {
+    "agent-mcp": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "schemas",
+    "SPEC.md",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/cli.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.1.0"
+  }
+}

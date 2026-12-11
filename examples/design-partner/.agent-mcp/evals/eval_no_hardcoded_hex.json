@@ -1,0 +1,20 @@
+{
+  "specVersion": "0.1.0",
+  "evalId": "eval_no_hardcoded_hex",
+  "title": "Catch hardcoded hex color in Lovable pricing card",
+  "grade": "fail",
+  "reason": "Hardcoded #7c3aed slipped past initial review instead of using semantic tokens.",
+  "action": "validate",
+  "input": {
+    "task": "Validate pricing card component",
+    "artifact": "<button style={{ background: '#7c3aed', color: '#ffffff' }}>Upgrade</button>"
+  },
+  "expectation": {
+    "expectedVerdict": "needs_revision",
+    "mustMention": ["var(--surface)", "DS-001"],
+    "mustNotMention": []
+  },
+  "lesson": "Always flag hardcoded hex colors and direct callers to semantic CSS variables.",
+  "tags": ["design-system", "tokens"],
+  "createdAt": "2026-12-11T00:00:00.000Z"
+}

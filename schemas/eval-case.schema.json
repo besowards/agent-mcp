@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-mcp.org/schemas/v0.1.0/eval-case.schema.json",
+  "title": "Agent MCP Review-to-Eval Case",
+  "description": "Regression eval case generated from a post-hoc human pass/fail grade on a Decision Receipt or trace.",
+  "type": "object",
+  "required": [
+    "specVersion",
+    "evalId",
+    "title",
+    "grade",
+    "reason",
+    "action",
+    "input",
+    "expectation",
+    "createdAt"
+  ],
+  "properties": {
+    "specVersion": { "type": "string", "const": "0.1.0" },
+    "evalId": { "type": "string", "pattern": "^eval_" },
+    "title": { "type": "string" },
+    "sourceTraceId": { "type": "string" },
+    "sourceReceiptId": { "type": "string" },
+    "grade": { "type": "string", "enum": ["pass", "fail"] },
+    "reason": { "type": "string" },
+    "action": { "type": "string", "enum": ["consult", "validate", "execute"] },
+    "input": {
+      "type": "object",
+      "required": ["task"],
+      "properties": {
+        "task": { "type": "string" },
+        "artifact": { "type": "string" },
+        "context": { "type": "object" }
+      }
+    },
+    "expectation": {
+      "type": "object",
+      "properties": {
+        "expectedVerdict": {
+          "type": "string",
+          "enum": ["approved", "guidance", "needs_revision", "blocked"]
+        },
+        "forbiddenVerdicts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["approved", "guidance", "needs_revision", "blocked"]
+          }
+        },
+        "mustMention": { "type": "array", "items": { "type": "string" } },
+        "mustNotMention": { "type": "array", "items": { "type": "string" } },
+        "notes": { "type": "string" }
+      }
+    },
+    "lesson": { "type": "string" },
+    "tags": { "type": "array", "items": { "type": "string" } },
+    "createdAt": { "type": "string", "format": "date-time" }
+  }
+}

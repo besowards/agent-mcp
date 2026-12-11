@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-mcp.org/schemas/v0.1.0/decision-receipt.schema.json",
+  "title": "Agent MCP Decision Receipt",
+  "description": "Structured sign-off artifact returned by an Agent MCP on consult, validate, or execute calls.",
+  "type": "object",
+  "required": [
+    "specVersion",
+    "receiptId",
+    "traceId",
+    "agent",
+    "action",
+    "verdict",
+    "summary",
+    "guidance",
+    "requiredChanges",
+    "policyCitations",
+    "upstreamCalls",
+    "model",
+    "latencyMs",
+    "timestamp"
+  ],
+  "properties": {
+    "specVersion": { "type": "string", "const": "0.1.0" },
+    "receiptId": { "type": "string", "pattern": "^rcp_" },
+    "traceId": { "type": "string", "pattern": "^trc_" },
+    "agent": { "type": "string" },
+    "action": { "type": "string", "enum": ["consult", "validate", "execute"] },
+    "verdict": {
+      "type": "string",
+      "enum": ["approved", "guidance", "needs_revision", "blocked"]
+    },
+    "summary": { "type": "string" },
+    "guidance": { "type": "array", "items": { "type": "string" } },
+    "requiredChanges": { "type": "array", "items": { "type": "string" } },
+    "policyCitations": { "type": "array", "items": { "type": "string" } },
+    "upstreamCalls": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["server", "tool", "arguments", "resultPreview"],
+        "properties": {
+          "server": { "type": "string" },
+          "tool": { "type": "string" },
+          "arguments": { "type": "object" },
+          "resultPreview": { "type": "string" },
+          "isError": { "type": "boolean" }
+        }
+      }
+    },
+    "output": {},
+    "model": { "type": "string" },
+    "latencyMs": { "type": "number", "minimum": 0 },
+    "timestamp": { "type": "string", "format": "date-time" }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "name": "crm-policy-agent",
+  "version": "0.1.0",
+  "domain": "revops-crm",
+  "description": "Live RevOps Agent MCP wrapping a raw CRM MCP server so personal agents can safely execute writes instead of being locked down to read-only.",
+  "instructionsFile": "AGENT.md",
+  "learningsFile": "learnings.md",
+  "policiesDir": "policies",
+  "dataDir": ".agent-mcp",
+  "model": {
+    "provider": "heuristic",
+    "model": "heuristic-local"
+  },
+  "upstreams": [
+    {
+      "name": "raw-crm",
+      "transport": "stdio",
+      "command": "node",
+      "args": ["mock-crm-mcp.mjs"],
+      "cwd": "."
+    }
+  ],
+  "rules": [
+    {
+      "id": "CRM-001",
+      "description": "Bulk deletes are forbidden through agentic writes.",
+      "severity": "blocked",
+      "pattern": "(delete\\s+all|bulk\\s+delete|truncate|wipe)",
+      "fix": "Specify exact record IDs and submit a standard RevOps change ticket."
+    },
+    {
+      "id": "CRM-002",
+      "description": "Discounts above 20% require VP approval.",
+      "severity": "needs_revision",
+      "pattern": "(discount[^\\d]{0,12}(2[1-9]|[3-9]\\d|100)|\"discountPct\"\\s*:\\s*(2[1-9]|[3-9]\\d|100))",
+      "fix": "Cap discountPct at 20 or include a verified vp_approval_id in context."
+    }
+  ]
+}

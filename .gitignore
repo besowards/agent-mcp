@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.agent-mcp/traces/
+.env
+.env.*
+*.log
+.DS_Store
+coverage/
