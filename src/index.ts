@@ -1,4 +1,4 @@
-export { createAgentMcp } from "./server.js";
+export { createAgentMcp, handleStatelessHttp } from "./server.js";
 export type { AgentMcpInstance } from "./server.js";
 export { AgentMcpHarness } from "./harness.js";
 export type {

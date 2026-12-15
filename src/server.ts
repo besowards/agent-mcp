@@ -258,6 +258,37 @@ function buildMcpServer(harness: AgentMcpHarness): McpServer {
 }
 
 /**
+ * Serve one authorized Streamable HTTP request. The caller owns routing and
+ * authentication and must pass a fresh server with only the intended tools.
+ * For buffered proxies JSON mode avoids opening a long-lived SSE connection.
+ */
+export async function handleStatelessHttp(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestServer: McpServer,
+  { enableJsonResponse = false } = {}
+): Promise<void> {
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse,
+  });
+  res.once("close", () => {
+    void requestServer.close();
+  });
+  try {
+    await requestServer.connect(transport);
+    await transport.handleRequest(req, res);
+  } catch {
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "MCP request failed." }));
+    } else {
+      res.destroy();
+    }
+  }
+}
+
+/**
  * Create a live Agent MCP server wrapping domain rules, optional upstream MCP servers,
  * in-flight co-decisioning, Decision Receipts, and the Review-to-Eval compounding loop.
  */
@@ -300,16 +331,7 @@ export function createAgentMcp(options: AgentMcpOptions): AgentMcpInstance {
           return;
         }
 
-        const requestServer = buildMcpServer(harness);
-        const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
-        });
-        res.on("close", () => {
-          void transport.close();
-          void requestServer.close();
-        });
-        await requestServer.connect(transport);
-        await transport.handleRequest(req, res);
+        await handleStatelessHttp(req, res, buildMcpServer(harness));
       });
 
       await new Promise<void>((resolve) => {
