@@ -374,8 +374,7 @@ export class HeuristicLocalProvider implements ModelProvider {
       action === "execute" &&
       !hasBlocked &&
       !hasRevision &&
-      priorToolResults.length === 0 &&
-      input.tools.length > 0
+      priorToolResults.length === 0
     ) {
       const requestedTool =
         typeof parsedInput.context?.tool === "string"
@@ -401,6 +400,11 @@ export class HeuristicLocalProvider implements ModelProvider {
           model: this.modelName,
         };
       }
+      return {
+        content: JSON.stringify({ verdict: "blocked", summary: "Requested tool is unavailable." }),
+        toolCalls: [],
+        model: this.modelName,
+      };
     }
 
     let verdict: DecisionVerdict = action === "consult" ? "guidance" : "approved";

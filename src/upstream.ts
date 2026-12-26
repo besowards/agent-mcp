@@ -10,6 +10,8 @@ interface ConnectedUpstream {
   tools: Map<string, ProviderToolSpec>;
 }
 
+export const RESULT_PREVIEW_LIMIT = 400;
+
 export interface ToolExecutionResult {
   server: string;
   tool: string;
@@ -133,7 +135,7 @@ export class ToolRegistry {
           server: "local",
           tool: entry.tool.name,
           output,
-          textPreview: raw.slice(0, 400),
+          textPreview: raw.slice(0, RESULT_PREVIEW_LIMIT),
           isError: false,
         };
       } catch (err) {
@@ -142,7 +144,7 @@ export class ToolRegistry {
           server: "local",
           tool: entry.tool.name,
           output: { error: msg },
-          textPreview: msg.slice(0, 400),
+          textPreview: msg.slice(0, RESULT_PREVIEW_LIMIT),
           isError: true,
         };
       }
@@ -158,7 +160,7 @@ export class ToolRegistry {
         server: entry.upstream.config.name,
         tool: entry.originalName,
         output: result.content ?? result,
-        textPreview: text.slice(0, 400),
+        textPreview: text.slice(0, RESULT_PREVIEW_LIMIT),
         isError: Boolean(result.isError),
       };
     } catch (err) {
@@ -167,7 +169,7 @@ export class ToolRegistry {
         server: entry.upstream.config.name,
         tool: entry.originalName,
         output: { error: msg },
-        textPreview: msg.slice(0, 400),
+        textPreview: msg.slice(0, RESULT_PREVIEW_LIMIT),
         isError: true,
       };
     }
