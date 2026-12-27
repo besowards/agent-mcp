@@ -34,12 +34,56 @@ export interface ProviderTurnResult {
   model: string;
 }
 
+interface ProviderInput {
+  messages: ProviderMessage[];
+  tools: ProviderToolSpec[];
+  /** Callers may cancel earlier than the HTTP providers' 60-second deadline. */
+  signal?: AbortSignal;
+}
+
 export interface ModelProvider {
   readonly modelName: string;
-  complete(input: {
-    messages: ProviderMessage[];
-    tools: ProviderToolSpec[];
-  }): Promise<ProviderTurnResult>;
+  complete(input: ProviderInput): Promise<ProviderTurnResult>;
+}
+
+const PROVIDER_TIMEOUT_MS = 60_000;
+
+async function requestProvider(
+  provider: string,
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<unknown> {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException(`${provider} request timed out`, "TimeoutError"));
+  }, PROVIDER_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      // Discard the stream without waiting for an untrusted error document.
+      void res.body?.cancel().catch(() => {});
+      throw new Error(`${provider} request failed (${res.status})`);
+    }
+    return await res.json();
+  } catch (error) {
+    // Body reads can reject with a generic AbortError instead of the original reason.
+    controller.signal.throwIfAborted();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 /**
@@ -62,10 +106,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     this.maxTokens = config.maxTokens;
   }
 
-  async complete(input: {
-    messages: ProviderMessage[];
-    tools: ProviderToolSpec[];
-  }): Promise<ProviderTurnResult> {
+  async complete(input: ProviderInput): Promise<ProviderTurnResult> {
     const apiMessages = input.messages.map((m) => {
       if (m.role === "tool") {
         return {
@@ -109,25 +150,13 @@ export class OpenAICompatibleProvider implements ModelProvider {
       }));
     }
 
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-    };
-    if (this.apiKey) {
-      headers.authorization = `Bearer ${this.apiKey}`;
-    }
-
-    const res = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`OpenAI-compatible request failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = (await requestProvider(
+      "OpenAI-compatible",
+      `${this.baseUrl}/chat/completions`,
+      this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {},
+      body,
+      input.signal
+    )) as {
       model?: string;
       choices?: Array<{
         message?: {
@@ -194,10 +223,7 @@ export class AnthropicProvider implements ModelProvider {
     this.maxTokens = config.maxTokens;
   }
 
-  async complete(input: {
-    messages: ProviderMessage[];
-    tools: ProviderToolSpec[];
-  }): Promise<ProviderTurnResult> {
+  async complete(input: ProviderInput): Promise<ProviderTurnResult> {
     const systemPrompt = input.messages
       .filter((m) => m.role === "system")
       .map((m) => m.content)
@@ -250,22 +276,13 @@ export class AnthropicProvider implements ModelProvider {
       }));
     }
 
-    const res = await fetch(`${this.baseUrl}/v1/messages`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": this.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify(body),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Anthropic request failed (${res.status}): ${errText}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = (await requestProvider(
+      "Anthropic",
+      `${this.baseUrl}/v1/messages`,
+      { "x-api-key": this.apiKey, "anthropic-version": "2023-06-01" },
+      body,
+      input.signal
+    )) as {
       model?: string;
       content?: Array<{
         type: string;
@@ -321,10 +338,8 @@ export class HeuristicLocalProvider implements ModelProvider {
     this.rules = options.rules ?? [];
   }
 
-  async complete(input: {
-    messages: ProviderMessage[];
-    tools: ProviderToolSpec[];
-  }): Promise<ProviderTurnResult> {
+  async complete(input: ProviderInput): Promise<ProviderTurnResult> {
+    input.signal?.throwIfAborted();
     const userMsg = [...input.messages].reverse().find((m) => m.role === "user");
     const systemMsg = input.messages.find((m) => m.role === "system")?.content ?? "";
     const priorToolResults = input.messages.filter((m) => m.role === "tool");

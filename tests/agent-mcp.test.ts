@@ -111,6 +111,51 @@ describe("Agent MCP Core Harness & Review-to-Eval", () => {
   const execute = { action: "execute", task: "Save", context: { tool: "save", arguments: { n: 1 } } } as const;
   const tool = { name: "save", description: "Save", inputSchema: { type: "object" } };
 
+  describe.each([
+    ["openai-compatible", "OpenAI-compatible"],
+    ["anthropic", "Anthropic"],
+  ] as const)("%s requests", (provider, label) => {
+    const model = { provider, apiKeyEnv: "UNUSED_TEST_KEY" };
+    async function invoke(signal?: AbortSignal) {
+      const h = new AgentMcpHarness({ ...options, model, rootDir: await makeTempDir() });
+      return h.invoke({ ...validate, signal });
+    }
+    afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+    it("reports only the status and cancels the error body", async () => {
+      const res = new Response("x".repeat(1_048_576), { status: 503 });
+      const cancel = vi.spyOn(res.body!, "cancel");
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(res);
+      const error = await invoke().catch((e: Error) => e);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(error).toMatchObject({ message: `${label} request failed (503)` });
+    });
+
+    it("forwards the caller's cancellation to fetch", async () => {
+      const caller = new AbortController();
+      const reason = new Error("cancelled");
+      const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+        caller.abort(reason);
+        init?.signal?.throwIfAborted();
+        return Response.json({});
+      });
+      await expect(invoke(caller.signal)).rejects.toBe(reason);
+      expect(request.mock.calls[0][1]?.signal?.reason).toBe(reason);
+    });
+
+    it("keeps the deadline active through the response body", async () => {
+      vi.useFakeTimers();
+      const res = new Response();
+      const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(res);
+      res.json = async () => {
+        vi.advanceTimersByTime(60_000);
+        request.mock.calls[0][1]?.signal?.throwIfAborted();
+        return {};
+      };
+      await expect(invoke()).rejects.toMatchObject({ name: "TimeoutError" });
+    });
+  });
+
   it("finds the newest valid duplicate beyond 1,000 traces across UTF-8 blocks", async () => {
     const h = new AgentMcpHarness({ ...options, rootDir: await makeTempDir() });
     const receipt = await h.invoke(validate);

@@ -34,6 +34,8 @@ export interface InvokeInput {
   context?: Record<string, unknown>;
   caller?: string;
   recordTrace?: boolean;
+  /** Cancels pending model requests and stops subsequent tool calls. */
+  signal?: AbortSignal;
 }
 
 export interface GradeInput {
@@ -222,6 +224,7 @@ export class AgentMcpHarness {
   }
 
   async invoke(input: InvokeInput): Promise<DecisionReceipt> {
+    input.signal?.throwIfAborted();
     await this.init();
     const { receipt } = await this.run(input, this.provider);
     return receipt;
@@ -262,7 +265,9 @@ export class AgentMcpHarness {
     let usedModel = provider.modelName;
 
     for (let step = 0; !error && step < this.maxSteps; step++) {
-      const turn = await provider.complete({ messages, tools });
+      input.signal?.throwIfAborted();
+      const turn = await provider.complete({ messages, tools, signal: input.signal });
+      input.signal?.throwIfAborted();
       if (!turn || !Array.isArray(turn.toolCalls)) {
         error = "The model returned no valid turn.";
         break;
@@ -295,6 +300,7 @@ export class AgentMcpHarness {
       });
 
       for (const tc of turn.toolCalls) {
+        input.signal?.throwIfAborted();
         let content: string;
         let call: UpstreamToolCall;
         if (replay) {
