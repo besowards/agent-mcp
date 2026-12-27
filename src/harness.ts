@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
@@ -22,8 +23,9 @@ import {
   createModelProvider,
   ModelProvider,
   ProviderMessage,
+  ProviderToolSpec,
 } from "./providers.js";
-import { ToolRegistry } from "./upstream.js";
+import { RESULT_PREVIEW_LIMIT, ToolRegistry } from "./upstream.js";
 
 export interface InvokeInput {
   action: AgentAction;
@@ -32,6 +34,8 @@ export interface InvokeInput {
   context?: Record<string, unknown>;
   caller?: string;
   recordTrace?: boolean;
+  /** Cancels pending model requests and stops subsequent tool calls. */
+  signal?: AbortSignal;
 }
 
 export interface GradeInput {
@@ -68,31 +72,27 @@ export interface EvalSuiteSummary {
   results: EvalCaseRunResult[];
 }
 
-function extractJsonObject(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
+interface Replay {
+  tools: ProviderToolSpec[];
+  calls: Array<{ name: string; call: UpstreamToolCall; content: string }>;
+  error?: string;
+}
 
+const ModelDecision = DecisionReceiptSchema.pick({
+  verdict: true,
+  summary: true,
+  guidance: true,
+  requiredChanges: true,
+  policyCitations: true,
+  output: true,
+}).partial({ summary: true });
+
+function parseDecision(content: string) {
   try {
-    const parsed = JSON.parse(candidate);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
+    return ModelDecision.parse(JSON.parse(content));
   } catch {
-    const start = candidate.indexOf("{");
-    const end = candidate.lastIndexOf("}");
-    if (start >= 0 && end > start) {
-      try {
-        const parsed = JSON.parse(candidate.slice(start, end + 1));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        return null;
-      }
-    }
+    // A partial or malformed response cannot authorize an action.
   }
-  return null;
 }
 
 export class AgentMcpHarness {
@@ -224,13 +224,25 @@ export class AgentMcpHarness {
   }
 
   async invoke(input: InvokeInput): Promise<DecisionReceipt> {
+    input.signal?.throwIfAborted();
     await this.init();
+    const { receipt } = await this.run(input, this.provider);
+    return receipt;
+  }
+
+  private async run(
+    input: InvokeInput,
+    provider: ModelProvider,
+    replay?: Replay
+  ): Promise<{ receipt: DecisionReceipt; error?: string }> {
     const start = Date.now();
     const traceId = `trc_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const receiptId = `rcp_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 
     const { prompt: systemPrompt, learningsHash } = await this.buildSystemPrompt();
-    const tools = input.action === "execute" ? this.registry.listToolSpecs() : [];
+    const tools = replay
+      ? replay.tools
+      : input.action === "execute" ? this.registry.listToolSpecs() : [];
 
     const messages: ProviderMessage[] = [
       { role: "system", content: systemPrompt },
@@ -248,12 +260,19 @@ export class AgentMcpHarness {
 
     const upstreamCalls: UpstreamToolCall[] = [];
     let totalUsage: TokenUsage | undefined;
-    let finalContent = "";
-    let usedModel = this.provider.modelName;
+    let decision: ReturnType<typeof parseDecision>;
+    let error = replay?.error;
+    let usedModel = provider.modelName;
 
-    for (let step = 0; step < this.maxSteps; step++) {
-      const turn = await this.provider.complete({ messages, tools });
-      usedModel = turn.model;
+    for (let step = 0; !error && step < this.maxSteps; step++) {
+      input.signal?.throwIfAborted();
+      const turn = await provider.complete({ messages, tools, signal: input.signal });
+      input.signal?.throwIfAborted();
+      if (!turn || !Array.isArray(turn.toolCalls)) {
+        error = "The model returned no valid turn.";
+        break;
+      }
+      usedModel = turn.model ?? provider.modelName;
 
       if (turn.usage) {
         totalUsage = {
@@ -264,9 +283,15 @@ export class AgentMcpHarness {
       }
 
       if (turn.toolCalls.length === 0) {
-        finalContent = turn.content;
+        decision = parseDecision(turn.content);
+        if (!decision) error = "The model returned no valid decision.";
         break;
       }
+      if (input.action !== "execute") {
+        error = "Tool calls require an execute action.";
+        break;
+      }
+      if (step + 1 >= this.maxSteps) break;
 
       messages.push({
         role: "assistant",
@@ -275,35 +300,48 @@ export class AgentMcpHarness {
       });
 
       for (const tc of turn.toolCalls) {
-        const res = await this.registry.execute(tc.name, tc.arguments);
-        upstreamCalls.push({
-          server: res.server,
-          tool: res.tool,
-          arguments: tc.arguments,
-          resultPreview: res.textPreview,
-          isError: res.isError,
-        });
-        messages.push({
-          role: "tool",
-          toolCallId: tc.id,
-          content:
-            typeof res.output === "string" ? res.output : JSON.stringify(res.output),
-        });
+        input.signal?.throwIfAborted();
+        let content: string;
+        let call: UpstreamToolCall;
+        if (replay) {
+          const recorded = replay.calls[upstreamCalls.length];
+          if (
+            !recorded ||
+            recorded.name !== tc.name ||
+            !isDeepStrictEqual(recorded.call.arguments, tc.arguments)
+          ) {
+            error = `Unsupported replay: no matching recorded result for "${tc.name}".`;
+            break;
+          }
+          call = recorded.call;
+          content = recorded.content;
+        } else {
+          const res = await this.registry.execute(tc.name, tc.arguments);
+          call = {
+            server: res.server,
+            tool: res.tool,
+            arguments: tc.arguments,
+            resultPreview: res.textPreview,
+            isError: res.isError,
+          };
+          content = typeof res.output === "string" ? res.output : JSON.stringify(res.output);
+        }
+        upstreamCalls.push(call);
+        if (call.isError || !content?.trim()) {
+          error = `Tool "${tc.name}" failed or returned no result.`;
+          break;
+        }
+        messages.push({ role: "tool", toolCallId: tc.id, content });
       }
     }
 
-    const parsed = extractJsonObject(finalContent);
-    const defaultVerdict: DecisionVerdict =
-      input.action === "consult" ? "guidance" : "approved";
-
-    const rawVerdict = parsed?.verdict;
-    const verdict: DecisionVerdict =
-      rawVerdict === "approved" ||
-      rawVerdict === "guidance" ||
-      rawVerdict === "needs_revision" ||
-      rawVerdict === "blocked"
-        ? rawVerdict
-        : defaultVerdict;
+    if (!decision && !error) error = "Step limit reached without a final decision.";
+    if (decision?.verdict === "approved" && input.action === "execute") {
+      if (!upstreamCalls.length) error = "No tool was executed.";
+      if (replay && upstreamCalls.length !== replay.calls.length) {
+        error = "Unsupported replay: the model skipped recorded tool calls.";
+      }
+    }
 
     const receipt: DecisionReceipt = DecisionReceiptSchema.parse({
       specVersion: SPEC_VERSION,
@@ -311,28 +349,17 @@ export class AgentMcpHarness {
       traceId,
       agent: this.name,
       action: input.action,
-      verdict,
-      summary:
-        typeof parsed?.summary === "string" && parsed.summary.trim()
-          ? parsed.summary
-          : finalContent.trim() || "Completed specialist review.",
-      guidance: Array.isArray(parsed?.guidance)
-        ? parsed.guidance.map(String)
-        : [],
-      requiredChanges: Array.isArray(parsed?.requiredChanges)
-        ? parsed.requiredChanges.map(String)
-        : [],
-      policyCitations: Array.isArray(parsed?.policyCitations)
-        ? parsed.policyCitations.map(String)
-        : [],
+      ...decision,
+      verdict: error ? "blocked" : decision?.verdict,
+      summary: error ?? (decision?.summary?.trim() || `Decision: ${decision?.verdict}.`),
       upstreamCalls,
-      output: parsed?.output,
+      output: error ? undefined : decision?.output,
       model: usedModel,
       latencyMs: Date.now() - start,
       timestamp: new Date().toISOString(),
     });
 
-    if (input.recordTrace !== false) {
+    if (!replay && input.recordTrace !== false) {
       const trace: TraceRecord = {
         specVersion: SPEC_VERSION,
         traceId,
@@ -353,7 +380,7 @@ export class AgentMcpHarness {
       await this.storage.appendTrace(trace);
     }
 
-    return receipt;
+    return { receipt, error };
   }
 
   /**
@@ -375,7 +402,8 @@ export class AgentMcpHarness {
 
     const evalId = `eval_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
     const expectation: EvalExpectation = {
-      expectedVerdict: input.expectedVerdict,
+      expectedVerdict: input.expectedVerdict ??
+        (input.grade === "pass" ? trace.receipt.verdict : undefined),
       forbiddenVerdicts:
         input.grade === "fail" && !input.expectedVerdict
           ? [trace.receipt.verdict]
@@ -429,87 +457,122 @@ export class AgentMcpHarness {
     return { evalCase, evalPath, learningApplied };
   }
 
+  // Replay has no live registry or upstream discovery, even on a fresh harness.
+  private async loadReplay(evalCase: EvalCase): Promise<Replay> {
+    const replay: Replay = { tools: [], calls: [] };
+    if (evalCase.action !== "execute") return replay;
+    const id = evalCase.sourceTraceId ?? evalCase.sourceReceiptId;
+    const source = id ? await this.storage.findTrace(id) : undefined;
+    if (
+      source?.action !== "execute" ||
+      (evalCase.sourceReceiptId && source.receiptId !== evalCase.sourceReceiptId) ||
+      (evalCase.sourceTraceId && source.traceId !== evalCase.sourceTraceId)
+    ) {
+      return { ...replay, error: "Unsupported replay: missing or mismatched execution trace." };
+    }
+
+    const { upstreamCalls, output, verdict } = source.receipt;
+    if (!upstreamCalls.length && verdict === "approved") {
+      return { ...replay, error: "Unsupported replay: missing recorded tool results." };
+    }
+
+    const names = new Set<string>();
+    for (const call of upstreamCalls) {
+      const name = call.server !== "local" && this.upstreams.length > 1
+        ? `${call.server}__${call.tool}` : call.tool;
+      let content = call.resultPreview;
+      // Only the final result may also be stored in full on the receipt.
+      if (content.length === RESULT_PREVIEW_LIMIT && !call.isError) {
+        const full = typeof output === "string" ? output : JSON.stringify(output);
+        if (call !== upstreamCalls.at(-1) || !full?.startsWith(content)) {
+          return { ...replay, error: `Unsupported replay: incomplete result for "${name}".` };
+        }
+        content = full;
+      }
+      names.add(name);
+      replay.calls.push({ name, call, content });
+    }
+    // Let the model reconsider a previously blocked request. If it now tries the
+    // unrecorded call, the replay must fail instead of simulating a policy block.
+    const requested = evalCase.input.context?.tool;
+    if (typeof requested === "string") names.add(requested);
+    replay.tools = [...names].map((name) => ({
+      name, description: "Recorded tool", inputSchema: { type: "object" },
+    }));
+    return replay;
+  }
+
   /**
    * Replay all saved Review-to-Eval cases against the current harness + learnings + model.
    */
   async runEvals(options?: { modelOverride?: Partial<ModelConfig> }): Promise<EvalSuiteSummary> {
-    await this.init();
     const cases = await this.storage.listEvalCases();
-
-    const originalProvider = this.provider;
-    if (options?.modelOverride) {
-      const merged = ModelConfigSchema.parse({
-        ...this.modelConfig,
-        ...options.modelOverride,
-      });
-      this.provider = createModelProvider(merged, this.rules);
-    }
+    const provider = options?.modelOverride
+      ? createModelProvider(ModelConfigSchema.parse({
+          ...this.modelConfig,
+          ...options.modelOverride,
+        }), this.rules)
+      : this.provider;
 
     const results: EvalCaseRunResult[] = [];
-    try {
-      for (const evalCase of cases) {
-        const receipt = await this.invoke({
-          action: evalCase.action,
-          task: evalCase.input.task,
-          artifact: evalCase.input.artifact,
-          context: evalCase.input.context,
-          caller: "agent-mcp-eval",
-          recordTrace: false,
-        });
+    for (const evalCase of cases) {
+      const replay = await this.loadReplay(evalCase);
+      const { receipt, error } = await this.run({
+        action: evalCase.action,
+        ...evalCase.input,
+        caller: "agent-mcp-eval",
+      }, provider, replay);
 
-        const reasons: string[] = [];
-        const searchable = [
-          receipt.summary,
-          ...receipt.guidance,
-          ...receipt.requiredChanges,
-          ...receipt.policyCitations,
-        ]
-          .join("\n")
-          .toLowerCase();
+      const reasons: string[] = error ? [error] : [];
+      const searchable = [
+        receipt.summary,
+        ...receipt.guidance,
+        ...receipt.requiredChanges,
+        ...receipt.policyCitations,
+      ]
+        .join("\n")
+        .toLowerCase();
 
-        if (
-          evalCase.expectation.expectedVerdict &&
-          receipt.verdict !== evalCase.expectation.expectedVerdict
-        ) {
-          reasons.push(
-            `Expected verdict "${evalCase.expectation.expectedVerdict}", got "${receipt.verdict}".`
-          );
-        }
-
-        if (
-          evalCase.expectation.forbiddenVerdicts?.includes(receipt.verdict)
-        ) {
-          reasons.push(
-            `Verdict "${receipt.verdict}" is forbidden by this regression eval.`
-          );
-        }
-
-        for (const phrase of evalCase.expectation.mustMention) {
-          if (!searchable.includes(phrase.toLowerCase())) {
-            reasons.push(`Response missed required guidance: "${phrase}".`);
-          }
-        }
-
-        for (const phrase of evalCase.expectation.mustNotMention) {
-          if (searchable.includes(phrase.toLowerCase())) {
-            reasons.push(`Response included forbidden text: "${phrase}".`);
-          }
-        }
-
-        results.push({
-          evalId: evalCase.evalId,
-          title: evalCase.title,
-          passed: reasons.length === 0,
-          reasons,
-          actualVerdict: receipt.verdict,
-          expectedVerdict: evalCase.expectation.expectedVerdict,
-          latencyMs: receipt.latencyMs,
-          model: receipt.model,
-          receipt,
-        });
+      if (
+        evalCase.expectation.expectedVerdict &&
+        receipt.verdict !== evalCase.expectation.expectedVerdict
+      ) {
+        reasons.push(
+          `Expected verdict "${evalCase.expectation.expectedVerdict}", got "${receipt.verdict}".`
+        );
       }
-    } finally {
-      this.provider = originalProvider;
+
+      if (
+        evalCase.expectation.forbiddenVerdicts?.includes(receipt.verdict)
+      ) {
+        reasons.push(
+          `Verdict "${receipt.verdict}" is forbidden by this regression eval.`
+        );
+      }
+
+      for (const phrase of evalCase.expectation.mustMention) {
+        if (!searchable.includes(phrase.toLowerCase())) {
+          reasons.push(`Response missed required guidance: "${phrase}".`);
+        }
+      }
+
+      for (const phrase of evalCase.expectation.mustNotMention) {
+        if (searchable.includes(phrase.toLowerCase())) {
+          reasons.push(`Response included forbidden text: "${phrase}".`);
+        }
+      }
+
+      results.push({
+        evalId: evalCase.evalId,
+        title: evalCase.title,
+        passed: reasons.length === 0,
+        reasons,
+        actualVerdict: receipt.verdict,
+        expectedVerdict: evalCase.expectation.expectedVerdict,
+        latencyMs: receipt.latencyMs,
+        model: receipt.model,
+        receipt,
+      });
     }
 
     const passed = results.filter((r) => r.passed).length;
@@ -519,7 +582,7 @@ export class AgentMcpHarness {
       passed,
       failed: total - passed,
       passRate: total === 0 ? 1 : passed / total,
-      model: results[0]?.model ?? this.provider.modelName,
+      model: results[0]?.model ?? provider.modelName,
       results,
     };
   }

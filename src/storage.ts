@@ -1,4 +1,4 @@
-import { mkdir, appendFile, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, open, appendFile, readFile, readdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -8,6 +8,45 @@ import {
   TraceRecord,
   TraceRecordSchema,
 } from "./types.js";
+
+// Split on LF bytes before decoding so a block boundary can cross a UTF-8 code point.
+async function* matchingLines(filePath: string, id: string) {
+  const needle = Buffer.from(JSON.stringify(id));
+  const file = await open(filePath, "r");
+  try {
+    let position = (await file.stat()).size;
+    const buffer = Buffer.allocUnsafe(Math.min(position, 64 * 1024));
+    const tail: Buffer[] = [];
+    while (position > 0) {
+      const block = buffer.subarray(0, position);
+      position -= block.length;
+      for (let offset = 0; offset < block.length;) {
+        const { bytesRead } = await file.read(block, offset, block.length - offset, position + offset);
+        if (!bytesRead) throw new Error("Trace file truncated during lookup.");
+        offset += bytesRead;
+      }
+
+      let end = block.length;
+      while (end > 0) {
+        const newline = block.lastIndexOf(10, end - 1);
+        const part = block.subarray(newline + 1, end);
+        if (newline < 0 && position > 0) {
+          tail.push(Buffer.from(part));
+          break;
+        }
+        const line = tail.length ? Buffer.concat([part, ...tail.reverse()]) : part;
+        // JSON permits Unicode and slash escapes even for ordinary ID characters.
+        if (line.includes(needle) || line.includes("\\u") || (id.includes("/") && line.includes("\\/"))) {
+          yield line.toString("utf8").trim();
+        }
+        tail.length = 0;
+        end = newline;
+      }
+    }
+  } finally {
+    await file.close();
+  }
+}
 
 export class AgentMcpStorage {
   readonly dataDir: string;
@@ -35,13 +74,16 @@ export class AgentMcpStorage {
     return filePath;
   }
 
-  async listTraces(limit = 50): Promise<TraceRecord[]> {
+  private async traceFiles(): Promise<string[]> {
     if (!existsSync(this.tracesDir)) return [];
-    const files = (await readdir(this.tracesDir))
+    return (await readdir(this.tracesDir))
       .filter((f) => f.endsWith(".jsonl"))
       .sort()
       .reverse();
+  }
 
+  async listTraces(limit = 50): Promise<TraceRecord[]> {
+    const files = await this.traceFiles();
     const traces: TraceRecord[] = [];
     for (const file of files) {
       const raw = await readFile(path.join(this.tracesDir, file), "utf8");
@@ -65,10 +107,19 @@ export class AgentMcpStorage {
   }
 
   async findTrace(idOrReceiptId: string): Promise<TraceRecord | undefined> {
-    const traces = await this.listTraces(1000);
-    return traces.find(
-      (t) => t.traceId === idOrReceiptId || t.receiptId === idOrReceiptId
-    );
+    for (const file of await this.traceFiles()) {
+      const filePath = path.join(this.tracesDir, file);
+      for await (const line of matchingLines(filePath, idOrReceiptId)) {
+        try {
+          const row = JSON.parse(line);
+          if (row?.traceId !== idOrReceiptId && row?.receiptId !== idOrReceiptId) continue;
+          const result = TraceRecordSchema.safeParse(row);
+          if (result.success) return result.data;
+        } catch {
+          // Ignore incomplete or malformed lines, as in listTraces.
+        }
+      }
+    }
   }
 
   async saveEvalCase(evalCase: EvalCase): Promise<string> {

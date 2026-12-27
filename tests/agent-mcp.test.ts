@@ -1,12 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createAgentMcp, loadAgentMcpFromDir } from "../src/index.js";
+import { AgentMcpHarness, createAgentMcp, loadAgentMcpFromDir } from "../src/index.js";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -27,7 +27,7 @@ afterEach(async () => {
 describe("Agent MCP Core Harness & Review-to-Eval", () => {
   it("steers in-flight, validates artifacts, records traces, and compounds learnings into evals", async () => {
     const dir = await makeTempDir();
-    const agent = createAgentMcp({
+    const harness = new AgentMcpHarness({
       name: "test-design-agent",
       domain: "design-system",
       instructions: "Keep UI clean and token-based.",
@@ -45,7 +45,7 @@ describe("Agent MCP Core Harness & Review-to-Eval", () => {
 
     try {
       // 1. Validate a bad component -> needs_revision
-      const badReceipt = await agent.harness.invoke({
+      const badReceipt = await harness.invoke({
         action: "validate",
         task: "Check hero CTA button",
         artifact: "<button style={{ background: '#7c3aed' }}>Start</button>",
@@ -58,7 +58,7 @@ describe("Agent MCP Core Harness & Review-to-Eval", () => {
       expect(badReceipt.policyCitations).toContain("DS-001: No hardcoded hex colors");
 
       // 2. Validate a clean component -> approved
-      const goodReceipt = await agent.harness.invoke({
+      const goodReceipt = await harness.invoke({
         action: "validate",
         task: "Check hero CTA button",
         artifact: "<button style={{ background: 'var(--accent)' }}>Start</button>",
@@ -67,14 +67,14 @@ describe("Agent MCP Core Harness & Review-to-Eval", () => {
       expect(goodReceipt.verdict).toBe("approved");
 
       // 3. Review-to-Eval: human catches a missed issue on a consult trace
-      const consultReceipt = await agent.harness.invoke({
+      const consultReceipt = await harness.invoke({
         action: "consult",
         task: "Design a hero section with two primary buttons",
         caller: "cursor",
       });
       expect(consultReceipt.verdict).toBe("guidance");
 
-      const graded = await agent.harness.gradeTrace({
+      const graded = await harness.gradeTrace({
         traceOrReceiptId: consultReceipt.receiptId,
         grade: "fail",
         expectedVerdict: "guidance",
@@ -88,22 +88,160 @@ describe("Agent MCP Core Harness & Review-to-Eval", () => {
       expect(learningsRaw).toContain("Always use only one primary CTA above the fold.");
 
       // 4. Subsequent eval replay immediately benefits from compounded learnings.md!
-      const evalSummary = await agent.harness.runEvals();
+      const evalSummary = await harness.runEvals();
       expect(evalSummary.total).toBe(1);
       expect(evalSummary.passed).toBe(1);
       expect(evalSummary.passRate).toBe(1);
 
       // 5. Export distillation dataset (excludes the failed trace!)
       const outPath = path.join(dir, "distill.jsonl");
-      const { prompt } = await agent.harness.buildSystemPrompt();
-      const exported = await agent.harness.storage.exportDistillationDataset({
+      const { prompt } = await harness.buildSystemPrompt();
+      const exported = await harness.storage.exportDistillationDataset({
         systemPrompt: prompt,
         outputPath: outPath,
       });
       expect(exported.count).toBe(2); // badReceipt + goodReceipt, excluding failed consultReceipt
     } finally {
-      await agent.close();
+      await harness.close();
     }
+  });
+
+  const options = { name: "test", instructions: "Review." };
+  const validate = { action: "validate", task: "Check" } as const;
+  const execute = { action: "execute", task: "Save", context: { tool: "save", arguments: { n: 1 } } } as const;
+  const tool = { name: "save", description: "Save", inputSchema: { type: "object" } };
+
+  describe.each([
+    ["openai-compatible", "OpenAI-compatible"],
+    ["anthropic", "Anthropic"],
+  ] as const)("%s requests", (provider, label) => {
+    const model = { provider, apiKeyEnv: "UNUSED_TEST_KEY" };
+    async function invoke(signal?: AbortSignal) {
+      const h = new AgentMcpHarness({ ...options, model, rootDir: await makeTempDir() });
+      return h.invoke({ ...validate, signal });
+    }
+    afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+    it("reports only the status and cancels the error body", async () => {
+      const res = new Response("x".repeat(1_048_576), { status: 503 });
+      const cancel = vi.spyOn(res.body!, "cancel");
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(res);
+      const error = await invoke().catch((e: Error) => e);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(error).toMatchObject({ message: `${label} request failed (503)` });
+    });
+
+    it("forwards the caller's cancellation to fetch", async () => {
+      const caller = new AbortController();
+      const reason = new Error("cancelled");
+      const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+        caller.abort(reason);
+        init?.signal?.throwIfAborted();
+        return Response.json({});
+      });
+      await expect(invoke(caller.signal)).rejects.toBe(reason);
+      expect(request.mock.calls[0][1]?.signal?.reason).toBe(reason);
+    });
+
+    it("keeps the deadline active through the response body", async () => {
+      vi.useFakeTimers();
+      const res = new Response();
+      const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(res);
+      res.json = async () => {
+        vi.advanceTimersByTime(60_000);
+        request.mock.calls[0][1]?.signal?.throwIfAborted();
+        return {};
+      };
+      await expect(invoke()).rejects.toMatchObject({ name: "TimeoutError" });
+    });
+  });
+
+  it("finds the newest valid duplicate beyond 1,000 traces across UTF-8 blocks", async () => {
+    const h = new AgentMcpHarness({ ...options, rootDir: await makeTempDir() });
+    const receipt = await h.invoke(validate);
+    const [row] = await h.storage.listTraces();
+    const task = "🎨界".repeat(25_000);
+    const newer = JSON.stringify({ ...row, input: { task } });
+    const filler = JSON.stringify({ ...row, traceId: "other", receiptId: "other" });
+    const file = path.join(h.storage.tracesDir, "9999-12-31.jsonl");
+    await writeFile(file, [
+      newer, ...Array(1000).fill(filler), JSON.stringify({ traceId: row.traceId }),
+      newer.slice(0, 100), "not JSON", JSON.stringify({ ...row, traceId: "last", receiptId: "other" }),
+    ].join("\n"));
+    for (const id of [receipt.traceId, receipt.receiptId]) {
+      expect((await h.storage.findTrace(id))?.input.task).toBe(task);
+    }
+    expect((await h.storage.findTrace("other"))?.traceId).toBe("last");
+    expect(await h.storage.listTraces(1)).toEqual([await h.storage.findTrace("last")]);
+    expect(await h.storage.findTrace("missing")).toBeUndefined();
+  });
+
+  it("fails a changed passing verdict and honors a specified replacement", async () => {
+    const h = new AgentMcpHarness({ ...options, rootDir: await makeTempDir() });
+    const { receiptId } = await h.invoke(validate);
+    const grade = { traceOrReceiptId: receiptId, grade: "pass", reason: "Correct" } as const;
+    await h.gradeTrace(grade);
+    await h.gradeTrace({ ...grade, expectedVerdict: "blocked" });
+    h.setProvider({ modelName: "stub", complete: async () => ({
+      model: "stub", content: '{"verdict":"blocked"}', toolCalls: [],
+    }) });
+    const result = await h.runEvals();
+    expect(result.passed).toBe(1);
+    expect(result.results.find(r => !r.passed)?.expectedVerdict).toBe("approved");
+  });
+
+  it.each(["", "invalid", "{}", '{"verdict":"other"}', '{"verdict":"approved"', '{"verdict":"approved"}!'])(
+    "blocks invalid provider output %j", async content => {
+      const h = new AgentMcpHarness({ ...options, rootDir: await makeTempDir() });
+      h.setProvider({ modelName: "stub", complete: async () => ({ model: "stub", content, toolCalls: [] }) });
+      expect((await h.invoke(validate)).verdict).toBe("blocked");
+    }
+  );
+
+  it("blocks unavailable tools, execution errors and step exhaustion", async () => {
+    const rootDir = await makeTempDir();
+    const save = vi.fn(() => { throw new Error("disk full"); });
+    const tools = [{ ...tool, execute: save }];
+    for (const config of [{}, { tools, maxSteps: 1 }, { tools }]) {
+      const h = new AgentMcpHarness({ ...options, rootDir, ...config });
+      expect((await h.invoke(execute)).verdict).toBe("blocked");
+    }
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays recorded results without repeating writes and fails on missing evidence", async () => {
+    const output = { saved: "data".repeat(150) };
+    const save = vi.fn(() => output);
+    const rootDir = await makeTempDir();
+    const h = new AgentMcpHarness({ ...options, rootDir, tools: [{ ...tool, execute: save }] });
+    const live = await h.invoke(execute);
+    const { evalCase } = await h.gradeTrace({ traceOrReceiptId: live.traceId, grade: "pass", reason: "Saved" });
+    const [result] = (await h.runEvals()).results;
+    expect(result.passed).toBe(true);
+    expect(result.receipt.output).toEqual(output);
+    const offline = new AgentMcpHarness({ ...options, rootDir });
+    expect((await offline.runEvals()).passed).toBe(1);
+    evalCase.expectation.expectedVerdict = "blocked";
+    evalCase.input.context = { tool: "save", arguments: { n: 2 } };
+    await h.storage.saveEvalCase(evalCase);
+    expect((await h.runEvals()).failed).toBe(1);
+    await rm(h.storage.tracesDir, { recursive: true });
+    const [missing] = (await h.runEvals()).results;
+    expect(missing.passed).toBe(false);
+    expect(missing.reasons.join()).toMatch(/unsupported replay/i);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("distinguishes a policy block from an unrecorded execution", async () => {
+    const rootDir = await makeTempDir();
+    const h = new AgentMcpHarness({ ...options, rootDir, rules: [
+      { id: "hold", description: "Hold writes", severity: "blocked", pattern: "Save", fix: "Wait" },
+    ] });
+    const live = await h.invoke(execute);
+    await h.gradeTrace({ traceOrReceiptId: live.traceId, grade: "pass", reason: "Hold" });
+    expect((await h.runEvals()).passed).toBe(1);
+    const changed = new AgentMcpHarness({ ...options, rootDir });
+    expect((await changed.runEvals()).results[0].reasons.join()).toMatch(/unsupported replay/i);
   });
 });
 
